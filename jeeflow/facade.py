@@ -28,9 +28,11 @@ from .engine import (Engine, KEY_ADMIN_ID, KEY_AUTO_ID, KEY_CC_ACTORS, KEY_CC_AC
                      KEY_PROCESS_START_NEXT_NODE_OPERATOR, KEY_SUBMIT_TYPE,
                      apply_initial_tasks)
 from .extensions import EventType, ProcessEvent
-from .model import (FlowNode, ProcessDefine, ProcessDesign, ProcessDesignHis, ProcessSurrogate,
+from .model import (FlowModel, FlowNode, ProcessDefine, ProcessDesign, ProcessDesignHis, ProcessSurrogate,
                     TaskState, InstanceState, ERR_EXIST_UN_FINISH_INSTANCE, parse_flow_model,
                     validate_define_task_type)
+from .candidate import (CandidateContext, GlobalCandidateHandler, has_candidate_source,
+                        invoke_candidate_handler, normalize_user_ids, split_values)
 from .reapply import VAR_BRANCH_CTX, VAR_REAPPLY_CTX
 
 # 任务行 ext 的「引擎控制键」集合（issues/121 P1 判据体）：行级首节点标记 ＋ spec 04 的
@@ -1548,13 +1550,28 @@ class JeeflowFacade:
         inst = await self._repo.find_instance_by_id(task.processInstanceId)
         if not inst:
             raise ValueError("流程实例不存在")
-        # 模型候选解析：后继任务节点的 candidateUsers 配置
-        candidates = []
+        operator = args.get("operator")
+        operator = "" if operator is None else str(operator)
+        if operator == "":
+            operator = task.createUser or ""
+        if operator == "" and task.actorIds:
+            operator = str(task.actorIds[0])
+
+        candidates: list[str] = []
+        configured = False
         def_ = await self._repo.find_define_by_id(inst.defineId)
         if def_:
             try:
-                flow = json.loads(def_.content)
-                candidates = await self._next_task_candidates(flow, task.taskName)
+                flow = parse_flow_model(json.loads(def_.content))
+                next_nodes = self._next_task_nodes(flow, task.taskName)
+                # 来源探测先于 handler 调用：即使所有来源执行失败，也不会误回退全量用户。
+                configured = any(has_candidate_source(self._candidate_node(node))
+                                 for node in next_nodes)
+                vars_ = dict(inst.variables or {})
+                vars_.update(args)
+                candidates, _ = await self._next_task_candidates(
+                    flow, task.taskName, inst=inst, task=task,
+                    args=vars_, operator=operator)
             except Exception:
                 pass
         if candidates:
@@ -1562,25 +1579,28 @@ class JeeflowFacade:
             # 第一级 user_search_by_id（findById，可同步/异步）→ 第二级 engine.user_prov.get_user → 兜底；
             # 修前恒兜底 {c,c,c}（provider 真名被丢，C99 ⑩ 派 3）。
             rows = []
-            for c in candidates:
+            for candidate in candidates:
                 src = None
                 if self._user_search_by_id is not None:
-                    r = self._user_search_by_id(c)
-                    if inspect.isawaitable(r):
-                        r = await r
-                    if r:
-                        src = r
+                    result = self._user_search_by_id(candidate)
+                    if inspect.isawaitable(result):
+                        result = await result
+                    if result:
+                        src = result
                 if src is None and self._engine.user_prov is not None:
                     try:
-                        u = await self._engine.user_prov.get_user(c)
+                        user = await self._engine.user_prov.get_user(candidate)
                     except Exception:
-                        u = None
-                    if u is not None:
-                        src = {"userId": u.userId, "realName": u.realName}
-                        if u.deptName:
-                            src["deptName"] = u.deptName
-                rows.append(self._candidate_row(c, src))
+                        user = None
+                    if user is not None:
+                        src = {"userId": user.userId, "realName": user.realName}
+                        if user.deptName:
+                            src["deptName"] = user.deptName
+                rows.append(self._candidate_row(candidate, src))
             return self._page_data(rows, len(rows), page_num, page_size)
+        # issues/260：已配置候选源但解析为空必须返回空页，不能悄悄放开成全量用户。
+        if configured:
+            return self._page_data([], 0, page_num, page_size)
         # 无模型候选 → 用户分页搜索（依赖 user_search 钩子）
         if self._user_search is None:
             raise ValueError("未配置 user_search（用户搜索钩子）")
@@ -1590,57 +1610,95 @@ class JeeflowFacade:
         rows, total = result
         return self._page_data(rows, total, page_num, page_size)
 
-    async def _next_task_candidates(self, flow: dict, task_name: str) -> list:
-        result = []
-        visited = set()
+    @staticmethod
+    def _candidate_properties(node: FlowNode) -> dict:
+        """候选配置读取：顶层优先、旧设计器 ``properties.field`` 兜底（issues/177）。"""
+        props = dict(node.properties or {})
+        nested = props.get("field") if isinstance(props.get("field"), dict) else {}
+        effective = dict(nested)
+        for key, value in props.items():
+            if key == "candidateHandler":
+                if value is not None and str(value).strip() != "":
+                    effective[key] = value
+            elif key in ("candidateUsers", "candidateGroups", "candidatePosts", "candidateDeptIds"):
+                # 0 是合法值，不能沿用旧 truthiness 判据；空顶层仍允许 field 旧值兜底。
+                if split_values(value):
+                    effective[key] = value
+            else:
+                effective[key] = value
+        return effective
 
-        async def collect(node: dict):
-            # issues/177 R11：顶层优先、`field` 子对象兜底（形状对齐 163 会签条件腿）
-            props = node.get("properties") or {}
-            field = props.get("field") if isinstance(props.get("field"), dict) else {}
+    @classmethod
+    def _candidate_node(cls, node: FlowNode) -> FlowNode:
+        return dataclasses.replace(node, properties=cls._candidate_properties(node))
 
-            def prop_str(key):
-                v = props.get(key, "")
-                if v:
-                    return v
-                return field.get(key, "")
+    @staticmethod
+    def _next_task_nodes(flow: FlowModel, task_name: str) -> list[FlowNode]:
+        """后继任务节点；保持 fork/join/decision 穿透回归，任务节点本身不继续深挖。"""
+        by_id = {node.id: node for node in flow.nodes}
+        visited: set[str] = set()
+        seen_tasks: set[str] = set()
+        result: list[FlowNode] = []
 
-            v = prop_str("candidateUsers")
-            if v:
-                for s in str(v).split(","):
-                    s = s.strip()
-                    if s and s not in result:
-                        result.append(s)
-            # candidateGroups：按角色取人（v1.6.0，对齐 boot4 GlobalCandidateHandler）
-            g = prop_str("candidateGroups")
-            if g and self._org_prov is not None:
-                for rc in str(g).split(","):
-                    rc = rc.strip()
-                    if not rc:
-                        continue
-                    ids = await self._org_prov.find_by_role(rc) or []
-                    for uid in ids:
-                        if uid and uid not in result:
-                            result.append(uid)
-
-        async def walk(node_id: str):
+        def walk(node_id: str):
             if node_id in visited:
                 return
             visited.add(node_id)
-            for e in flow.get("edges", []):
-                if e.get("sourceNodeId") != node_id:
+            for edge in flow.edges:
+                if edge.sourceNodeId != node_id:
                     continue
-                target = self._find_node(flow, e.get("targetNodeId"))
-                if not target:
+                target = by_id.get(edge.targetNodeId)
+                if target is None:
                     continue
-                if target.get("type") in ("snaker:task", "snaker:custom"):
-                    await collect(target)
-                    continue
-                if target.get("type") in ("snaker:fork", "snaker:join", "snaker:decision"):
-                    await walk(target.get("id"))
+                if target.type in ("snaker:task", "snaker:custom"):
+                    if target.id not in seen_tasks:
+                        seen_tasks.add(target.id)
+                        result.append(target)
+                elif target.type in ("snaker:fork", "snaker:join", "snaker:decision"):
+                    walk(target.id)
 
-        await walk(task_name)
+        walk(task_name)
         return result
+
+    async def _next_task_candidates(self, flow: FlowModel, task_name: str, *,
+                                    inst, task, args: dict, operator: str) -> tuple[list[str], bool]:
+        """按 Java 组合语义求候选：全局实例 → 节点指定 handler → 内联默认用户/角色。"""
+        result: list[str] = []
+        configured = False
+        ext = getattr(self._engine, "ext", None)
+        registry = getattr(ext, "registry", None)
+        resolver = getattr(self._engine, "resolve_default_actors", None)
+        inline_global = GlobalCandidateHandler(self._org_prov)
+        for raw_node in self._next_task_nodes(flow, task_name):
+            node = self._candidate_node(raw_node)
+            configured = configured or has_candidate_source(node)
+            context = CandidateContext(
+                node=node,
+                process_instance=inst,
+                process_task=task,
+                operator=operator,
+                args=args,
+                process_model=flow,
+                default_actor_resolver=resolver if callable(resolver) else None,
+            )
+            if registry is not None:
+                list_globals = getattr(registry, "list_global_candidates", None)
+                for handler in (list_globals() if callable(list_globals) else []):
+                    try:
+                        result.extend(await invoke_candidate_handler(handler, node, context))
+                    except Exception:  # noqa: BLE001 —— 单来源失败不影响其余来源
+                        continue
+            handler_name = node.properties.get("candidateHandler")
+            if handler_name is not None and str(handler_name).strip() != "" and registry is not None:
+                resolve_candidate = getattr(registry, "resolve_candidate", None)
+                handler = resolve_candidate(str(handler_name).strip()) if callable(resolve_candidate) else None
+                if handler is not None:
+                    try:
+                        result.extend(await invoke_candidate_handler(handler, node, context))
+                    except Exception:  # noqa: BLE001 —— 节点 handler 失败按空来源处理
+                        continue
+            result.extend(await inline_global.handle(node, context))
+        return normalize_user_ids(result), configured
 
     async def _processTask_surrogate(self, args: dict) -> dict:
         return await self._taskAddActor(args)

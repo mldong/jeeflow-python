@@ -186,6 +186,54 @@ def parse_cc_actors(value: Any) -> list[str]:
     return normalize_actors(value)
 
 
+def resolve_assignee_actors(node: FlowNode, inst: ProcessInstance, vars_: dict) -> list[str]:
+    """固定 ``assignee`` 解析；任务创建、回退与 SameAsAssignee 共用同一把尺子。"""
+    actors: list[str] = []
+    assignee = node.properties.get("assignee", "")
+    if not assignee:
+        return actors
+    for raw in assignee.split(","):
+        token = raw.strip()
+        if not token:
+            continue
+        if "applicant" in token:
+            token = token.replace("applicant", inst.operator)
+        value = vars_.get(token)
+        if value is not None:
+            values = value if isinstance(value, (list, tuple)) else [value]
+            for item in values:
+                actor = str(item).strip()
+                if actor != "" and actor not in actors:
+                    actors.append(actor)
+        elif token not in actors:
+            actors.append(token)
+    return actors
+
+
+async def resolve_default_actors(node: FlowNode, inst: ProcessInstance, operator: str,
+                                 vars_: dict, registry=None,
+                                 assignment_handler=None) -> list[str]:
+    """默认参与者解析纯函数，任务创建与 SameAsAssignee 候选页共用。
+
+    只读固定 ``assignee`` 与 ``assignmentHandler``；**不读** ``tf_nextNodeOperator``，
+    避免把本次正在选择的下一办理人循环算进候选。``applicant`` 仍解析为实例发起人。
+    """
+    actors = resolve_assignee_actors(node, inst, vars_)
+    if actors:
+        return actors
+    handler_name = node.properties.get("assignmentHandler", "")
+    if handler_name and registry is not None:
+        handler = registry.resolve_assignment(handler_name)
+        if handler is not None:
+            return await handler.assign(node, inst, operator) or []
+    if assignment_handler is not None:
+        result = assignment_handler(handler_name, node, inst)
+        if inspect.isawaitable(result):
+            result = await result
+        return result or []
+    return []
+
+
 class Engine:
     """引擎接口"""
 
@@ -1435,24 +1483,7 @@ class EngineImpl(Engine):
         next_op = normalize_actors(inst.variables.get(KEY_NEXT_NODE_OPERATOR))
         if next_op:
             return next_op
-        assignee = node.properties.get("assignee", "")
-        if assignee:
-            actors = []
-            for a in assignee.split(","):
-                token = a.strip()
-                if not token: continue
-                if "applicant" in token:
-                    token = token.replace("applicant", inst.operator)
-                if token in inst.variables:
-                    val = inst.variables[token]
-                    if isinstance(val, (list, tuple)):
-                        actors.extend(str(x) for x in val)
-                    else:
-                        actors.append(str(val))
-                else:
-                    actors.append(token)
-            return actors
-        return []
+        return resolve_assignee_actors(node, inst, inst.variables)
 
     async def _create_task_with_actors(self, node: FlowNode, inst: ProcessInstance, operator: str,
                                         vars_: dict, actors: list[str], process_name: str = "",
@@ -1885,6 +1916,14 @@ class EngineImpl(Engine):
         except Exception:  # noqa: BLE001 —— 建单不被委托查询打断
             logging.exception("[jeeflow] surrogate apply error, keep original actors: task=%s", task.id)
 
+    async def resolve_default_actors(self, node: FlowNode, inst: ProcessInstance,
+                                     operator: str, vars_: dict) -> list[str]:
+        """任务创建与 SameAsAssignee 候选共用的默认办理人解析入口。"""
+        registry = self.ext.registry if self.ext is not None else None
+        assignment_handler = self.ext.assignment_handler if self.ext is not None else None
+        return await resolve_default_actors(
+            node, inst, operator, vars_, registry, assignment_handler)
+
     async def _resolve_actors(self, node: FlowNode, inst: ProcessInstance, operator: str, vars_: dict) -> list[str]:
         # 1. 动态指定下一节点处理人优先（v1.0.1：对齐 boot3 tf_nextNodeOperator）
         #
@@ -1897,34 +1936,7 @@ class EngineImpl(Engine):
         next_op = normalize_actors(vars_.get(KEY_NEXT_NODE_OPERATOR))
         if next_op:
             return next_op
-        assignee = node.properties.get("assignee", "")
-        if assignee:
-            actors = []
-            for a in assignee.split(","):
-                token = a.strip()
-                if not token: continue
-                # mldong 契约特殊值：applicant → 流程发起人
-                if "applicant" in token:
-                    token = token.replace("applicant", inst.operator)
-                # token 即变量 key：命中用值（集合展开）、未命中字面量（对齐 boot3 args.get(token, token)）
-                if token in vars_:
-                    val = vars_[token]
-                    if isinstance(val, (list, tuple)):
-                        actors.extend(str(x) for x in val)
-                    else:
-                        actors.append(str(val))
-                else:
-                    actors.append(token)
-            return actors
-        handler_name = node.properties.get("assignmentHandler", "")
-        if handler_name and self.ext and self.ext.registry:
-            h = self.ext.registry.resolve_assignment(handler_name)
-            if h: return await h.assign(node, inst, operator)
-        if self.ext and self.ext.assignment_handler:
-            result = self.ext.assignment_handler(handler_name, node, inst)
-            if hasattr(result, '__await__'): return await result
-            return result
-        return []
+        return await self.resolve_default_actors(node, inst, operator, vars_)
 
     def _is_allowed(self, task: ProcessTask, operator: str) -> bool:
         # v1.0.1：系统代执行（flow.auto）/超级管理员（flow.admin）放行（对齐 boot3 isAllowed）

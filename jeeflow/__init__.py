@@ -4,7 +4,7 @@ from .facade import JeeflowFacade
 from .extensions import EngineExtensions, FlowInterceptor, HandlerRegistry, EventType, ProcessEvent
 from .memory import MemoryRepository
 from .repository import JdbcRepository, TsIDGenerator, MySqlAdapter, PostgresAdapter
-from .spi import (ProcessRepository, UserProvider, PostUserProvider,
+from .spi import (ProcessRepository, UserProvider, OrgUserProvider, PostUserProvider,
                   IDGenerator, ExpressionEvaluator,
                   normalize_actors, normalize_cc_actors, normalize_actor_value, require_present_id,
                   actor_delete_forms)
@@ -25,3 +25,12 @@ from .builtin import (register_builtin_assignments, OperatorAssignmentHandler, F
                       HANDLER_FORM_USER_DEPT_LEADER, HANDLER_FORM_USER_DEPT_MAIN_LEADER,
                       HANDLER_FORM_DEPT_LEADER, HANDLER_FORM_DEPT_MAIN_LEADER,
                       HANDLER_FORM_POST_ASSIGNMENT)
+from .candidate import (
+    CandidateHandler, CandidateContext, invoke_candidate_handler,
+    GlobalCandidateHandler, PostCandidateHandler, DeptLeaderCandidateHandler,
+    DeptMainLeaderCandidateHandler, SameAsAssigneeCandidateHandler, FormFieldCandidateHandler,
+    register_builtin_candidates,
+    HANDLER_GLOBAL_CANDIDATE, HANDLER_POST_CANDIDATE, HANDLER_DEPT_LEADER_CANDIDATE,
+    HANDLER_DEPT_MAIN_LEADER_CANDIDATE, HANDLER_SAME_AS_ASSIGNEE_CANDIDATE,
+    HANDLER_FORM_FIELD_CANDIDATE,
+)

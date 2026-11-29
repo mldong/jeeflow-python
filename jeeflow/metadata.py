@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from .action_permission import action_permission_provider_meta
+from .candidate import BUILTIN_CANDIDATE_SPECS
 
 # ─── 枚举字典 ────────────────────────────────────────────────────────────────
 
@@ -119,6 +120,13 @@ BUILTIN_ASSIGNMENT_METAS: list[HandlerMeta] = [
 ]
 
 
+BUILTIN_CANDIDATE_METAS: list[HandlerMeta] = [
+    HandlerMeta(type="CandidateHandler", className=spec.className,
+                displayName=spec.displayName, order=spec.order)
+    for spec in BUILTIN_CANDIDATE_SPECS
+]
+
+
 # issues/29（hub issues/248 跨语言续腿）：action 权限码映射 SPI 进内置清单
 # （类型名/类名串取自 ``action_permission_provider_meta``，与 java HandlerRegistry
 # ／go ／c# ／rust 的登记逐字一致；集成方可覆盖注册）
@@ -133,12 +141,14 @@ class HandlerRegistry:
     """处理器注册中心（可选能力：不注册不影响引擎加载行为）
 
     构造即内置通用 AssignmentHandler 元数据（注册名与 Java 类全限定名一致，跨语言通用）
+    ＋ 六枚 CandidateHandler 元数据（issues/260，与运行时共用内置清单）
     ＋ 1 条 ActionPermissionProvider 内置默认件元数据（issues/29）。
     """
 
     def __init__(self):
         self._handlers: dict[str, list[HandlerMeta]] = {}
         self.register_all(BUILTIN_ASSIGNMENT_METAS)
+        self.register_all(BUILTIN_CANDIDATE_METAS)
         self.register_all(BUILTIN_ACTION_PERMISSION_METAS)
 
     def register(self, meta: HandlerMeta) -> None:

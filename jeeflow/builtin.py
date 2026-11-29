@@ -8,6 +8,15 @@ from collections.abc import Collection, Mapping
 from typing import Optional, Union
 
 from .extensions import HandlerRegistry, IAssignmentHandler
+from .candidate import (
+    CandidateContext, CandidateHandler, GlobalCandidateHandler, PostCandidateHandler,
+    DeptLeaderCandidateHandler, DeptMainLeaderCandidateHandler,
+    SameAsAssigneeCandidateHandler, FormFieldCandidateHandler,
+    register_builtin_candidates,
+    HANDLER_GLOBAL_CANDIDATE, HANDLER_POST_CANDIDATE, HANDLER_DEPT_LEADER_CANDIDATE,
+    HANDLER_DEPT_MAIN_LEADER_CANDIDATE, HANDLER_SAME_AS_ASSIGNEE_CANDIDATE,
+    HANDLER_FORM_FIELD_CANDIDATE,
+)
 from .model import FlowNode, ProcessInstance
 from .spi import OrgUserProvider, PostUserProvider, UserProvider
 
@@ -403,7 +412,11 @@ def register_builtin_assignments(registry: HandlerRegistry,
                                  user_prov: Optional[UserProvider] = None,
                                  org_prov: Optional[OrgUserProvider] = None,
                                  post_prov: Optional[PostUserProvider] = None):
-    """注册内置通用参与者处理器到注册表（各组织维度 SPI 均可选）"""
+    """注册内置通用参与者处理器到注册表（各组织维度 SPI 均可选）。
+
+    同时注册六枚内置候选处理器，保持既有 ``register_builtin_assignments`` 接入点
+    无需改动即可使用 issues/260 的 ``candidateHandler`` FQCN。
+    """
     registry.register_assignment(HANDLER_OPERATOR_ASSIGNMENT, OperatorAssignmentHandler())
     registry.register_assignment(HANDLER_FORM_FIELD_ASSIGNEE, FormFieldAssigneeHandler())
     registry.register_assignment(HANDLER_DEPT_LEADER, DeptLeaderAssignmentHandler(user_prov, org_prov))
@@ -422,3 +435,5 @@ def register_builtin_assignments(registry: HandlerRegistry,
                                  FormDeptMainLeaderAssignmentHandler(user_prov, org_prov))
     registry.register_assignment(HANDLER_FORM_POST_ASSIGNMENT,
                                  FormPostAssignmentHandler(post_prov))
+    if hasattr(registry, "register_candidate"):
+        register_builtin_candidates(registry, org_prov=org_prov, post_prov=post_prov)

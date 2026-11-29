@@ -5,6 +5,7 @@ from enum import IntEnum
 from typing import Any, Callable, Optional, Union, Awaitable
 
 from .surrogate import ExtRepositorySurrogateApplier, SurrogateApplier
+from .candidate import CandidateHandler  # 统一候选人 SPI 出口（实现见 candidate.py）
 
 
 # ─── 事件码表（spec 11-events §11.3 · A 套整型）───────────────────────────────────
@@ -196,6 +197,8 @@ class HandlerRegistry:
         self._assignments: dict[str, IAssignmentHandler] = {}
         self._decisions: dict[str, IDecisionHandler] = {}
         self._customs: dict[str, ICustomHandler] = {}
+        self._candidates: dict[str, Any] = {}
+        self._global_candidates: list[Any] = []
 
     def register_assignment(self, name: str, handler: IAssignmentHandler):
         self._assignments[name] = handler
@@ -207,8 +210,25 @@ class HandlerRegistry:
         """注册记录类节点处理器，键＝流程定义 ``properties.clazz`` 的原样字符串（issues/141 G9）。"""
         self._customs[name] = handler
 
+    def register_candidate(self, name: str, handler: Any, *, is_global: bool = False):
+        """注册候选人处理器；``is_global=True`` 时每个候选页节点都会先执行它。
+
+        内置六枚只按 FQCN 注册、由节点 ``candidateHandler`` 选择，避免 FormField /
+        SameAsAssignee 在未选择时意外参与候选计算。
+        """
+        self._candidates[name] = handler
+        if is_global and handler not in self._global_candidates:
+            self._global_candidates.append(handler)
+
+    def list_global_candidates(self) -> list[Any]:
+        """全局候选处理器实例清单（注册顺序）。"""
+        return list(self._global_candidates)
+
     def resolve_assignment(self, name: str) -> Optional[IAssignmentHandler]:
         return self._assignments.get(name)
+
+    def resolve_candidate(self, name: str) -> Optional[Any]:
+        return self._candidates.get(name) if name else None
 
     def resolve_decision(self, name: str) -> Optional[IDecisionHandler]:
         return self._decisions.get(name)

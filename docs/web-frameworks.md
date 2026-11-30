@@ -28,6 +28,11 @@
 > **雪花 id 精度**：Python 引擎出口已 `stringifyIDs` 保证 id 为字符串，前端按字符串处理即可。
 > **listByType 转换**：`processDesign/listByType` 引擎返回 `Map<type, items>`；若前端按
 > boot3 惯例期望 `[{type, title, items}]`，转发层做一次转换（见各框架示例）。
+> **出口只含可发起项（issues/261）**：每 name 取「`state=1` 的定义中 `version` 最大」的一条
+> （先过滤状态、再比版本，与内置版 `ProcessDefineMapper.selectLastByName` 同序），因此
+> `processDefineId` 恒非空、`processDefineState` 恒为 `1`；从未发布或全部版本被禁用的设计
+> **整条 item 不出现**，某 type 被过滤空 ⇒ **该组 key 不出现**（不会有空数组组）。
+> 过滤归引擎出口，转发层只做 map→数组的**形状**转换，**不得再写一遍业务过滤**。
 
 ## 2. FastAPI（参考实现）
 

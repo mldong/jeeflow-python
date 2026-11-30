@@ -990,32 +990,48 @@ class JeeflowFacade:
         return None
 
     async def _processDesign_listByType(self, args: dict) -> dict:
-        """按类型分组列出流程设计（issue 30，对齐 Java issues/28）——不依赖框架字典：
-        设计全量 → 按 type 分组 → 组内每 name 取最新 define 的 {processDefineId, name,
-        displayName, icon, remark, jsonObject}。"""
+        """按类型分组列出流程设计（issue 30，对齐 Java issues/28；issues/261 只出可发起项）
+        ——不依赖框架字典：设计全量 → 每 name 取「state=1 的定义中 version 最大」的一条
+        （先过滤状态、再比版本，与内置版 ProcessDefineMapper.selectLastByName
+        `where t.name = #{name} and t.state=1 order by version desc limit 1` 同序）
+        → 无启用定义的设计整条不出现 → 按 type 分组（组被过滤空 ⇒ 该组 key 不出现）。
+        出口每条 item 形如 {processDesignId, name, displayName, icon, remark,
+        processDefineId（恒非空）, processDefineState（恒 1）, jsonObject}。"""
         ext = self._ext_repo()
         page_num = self._to_int(args.get("pageNum")) or 1
         page_size = self._to_int(args.get("pageSize")) or 10000
         rows, _total = await ext.page_designs(page_num, page_size, self._parse_m_query(args))
-        # 每 name 最新 define（version 最大）
+        # issues/261：每 name 最新的「启用」定义（version 最大）——禁用版不参与竞选，
+        # 故「最新禁用＋更早启用」回落到更早的启用版，而不是把卡片藏掉（对齐内置版/Java 参考实现）
         def_rows, _ = await self._repo.page_defines(1, 10000, [])
-        latest_by_name: dict = {}
+        latest_enabled_by_name: dict = {}
         for r in def_rows:
-            prev = latest_by_name.get(r.name)
+            if self._to_int(r.state) != 1:
+                continue
+            prev = latest_enabled_by_name.get(r.name)
             if prev is None or r.version > prev.version:
-                latest_by_name[r.name] = r
+                latest_enabled_by_name[r.name] = r
         groups: dict = {}
         for d in rows:
+            latest = latest_enabled_by_name.get(d.name)
+            if latest is None:
+                # issues/261：从未发布、或全部版本都被禁用 ⇒ 整条 item 不出现。
+                # None 不再是 processDefineId/processDefineState 的合法出口值
+                # （前端只有 processDefineState !== 0 一道过滤，挡不住 None，
+                #  旧形状会露出"卡片看得见、点进去 startAndExecute 必失败"的坏卡片）
+                continue
+            his = await ext.list_design_his(d.id)
+            # issues/261：组 key 只在该组真的落进 item 时才建——旧写法
+            # `groups.setdefault(type, []).append(...)` 会先建组再决定是否塞人，吐空组
             groups.setdefault(d.type or "", []).append({
                 "processDesignId": d.id,
                 "name": d.name,
                 "displayName": d.displayName,
                 "icon": getattr(d, "icon", None),
                 "remark": getattr(d, "remark", None),
-                "processDefineId": latest_by_name[d.name].id if d.name in latest_by_name else None,
-                "processDefineState": latest_by_name[d.name].state if d.name in latest_by_name else None,
-                "jsonObject": self._parse_graph((await ext.list_design_his(d.id))[0].content)
-                              if await ext.list_design_his(d.id) else None,
+                "processDefineId": latest.id,
+                "processDefineState": latest.state,
+                "jsonObject": self._parse_graph(his[0].content) if his else None,
             })
         return groups
 

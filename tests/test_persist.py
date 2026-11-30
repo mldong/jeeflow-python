@@ -623,13 +623,17 @@ async def test_facade_listByType_and_topLevelJson():
     his = await ext.list_design_his(1)
     assert his and '"nodes"' in his[0].content, "顶层 JSON 应序列化为内容快照"
 
-    # listByType 分组——issue 30
+    # listByType 分组——issue 30（issues/261 起出口只含"可发起"项 ⇒ 必须先 deploy 才会出现）
+    assert (await facade.flow("processDesign/deploy", {"id": 1, "operator": "user1"}))["code"] == 0
     r = await facade.flow("processDesign/listByType", {})
     assert r["code"] == 0, r
     groups = r["data"]
     assert "approval" in groups and groups["approval"][0]["name"] == "topjson"
     assert groups["approval"][0]["processDesignId"] == "1"  # 出口 id string（issue 38 E9）
     assert groups["approval"][0]["jsonObject"] is not None
+    # issues/261：设计 2（name=old2）此时还没有任何定义 ⇒ 整条 item 不出现
+    # （旧形状会吐 processDefineId/processDefineState = None 的坏卡片）
+    assert [x["name"] for x in groups["approval"]] == ["topjson"], groups["approval"]
 
     # 真实流程（01-simple + relTableName 注入）供 bizData 测试
     simple = open(os.path.join(FLOW_DIR, "01-simple.json"), encoding="utf-8").read()
@@ -656,20 +660,113 @@ async def test_facade_listByType_and_topLevelJson():
     assert r["data"]["tableName"] == "biz_top"
     assert r["data"]["title"] == "业务数据"
 
-    # ── issues/81：listByType items 必含 processDefineState（前端发起按钮硬依赖）──
+    # ── issues/81 + issues/261：listByType items 必含 processDefineState，且恒为 1 ──
     # 场景 A：deploy 后定义 state=1 → 可发起
     r = await facade.flow("processDesign/listByType", {})
     assert r["code"] == 0, r
     item_a = next(x for x in r["data"]["approval"] if x["name"] == "simple")
     assert str(item_a["processDefineId"]) == str(define_id), item_a
     assert item_a["processDefineState"] == 1, f"启用定义 processDefineState 应为 1: {item_a}"
-    # 场景 B：upAndDown 禁用 → 定义 state=0 → 前端置灰
+    # 场景 B（issues/261 改判）：唯一一版被 upAndDown 禁用 → 该设计不再出现在出口里。
+    # 旧期望是「item 仍出现 + processDefineState == 0（前端置灰）」——前端只有
+    # processDefineState !== 0 这一道过滤，挡不住未发布项的 None，于是"卡片看得见、
+    # 点进去 startAndExecute 必失败"。owner 拍板过滤下沉到引擎出口（对齐 Java 参考实现
+    # JeeflowFacade.designListByType 与 spec 06-facade「只出可发起项」）。
     r = await facade.flow("processDefine/upAndDown", {"id": define_id, "opType": 0})
     assert r["code"] == 0, r
     r = await facade.flow("processDesign/listByType", {})
     assert r["code"] == 0, r
-    item_b = next(x for x in r["data"]["approval"] if x["name"] == "simple")
-    assert item_b["processDefineState"] == 0, f"禁用定义 processDefineState 应为 0: {item_b}"
+    names_b = [x["name"] for x in r["data"]["approval"]]
+    assert "simple" not in names_b, f"定义禁用后 simple 不应再出现在 listByType 出口: {names_b}"
+    # 同组仍有可发起项（topjson）⇒ 组 key 保留，只丢那一条 item
+    assert names_b == ["topjson"], r["data"]["approval"]
+
+
+@pytest.mark.asyncio
+async def test_facade_listByType_only_startable_261():
+    """issues/261：processDesign/listByType 只返回可发起的流程（对齐 Java 参考实现
+    JeeflowFacadeTest.testDesignListByTypeOnlyStartable261 ＋ spec 06-facade）。
+
+    三条契约：
+    ① 从未发布的设计不出现在出口，且它的 type 组也不出现（不吐空组）；
+    ② deploy 两版后禁用最新版 ⇒ 回落到更早的启用版（内置版 selectLastByName
+       先 where state=1 再 order by version desc，禁用版不参与竞选）；
+    ③ 全表不变式：出口每条 item 的 processDefineId 非空、processDefineState 恒 1。
+    """
+    from jeeflow import JeeflowFacade
+    from jeeflow.spi import ProcessExtRepository
+    from jeeflow.model import ProcessDesign
+    repo = MemoryRepository()
+
+    class _Ext(ProcessExtRepository):
+        def __init__(self):
+            self.designs = {}
+            self.his = {}
+        async def find_surrogate_by_id(self, surrogate_id): return None
+        async def save_surrogate(self, s): pass
+        async def update_surrogate(self, s): pass
+        async def remove_surrogate(self, surrogate_id): pass
+        async def page_surrogates(self, page_num, page_size, conditions=None): return [], 0
+        async def get_surrogate(self, operator, process_name, now): return None
+        async def find_design_by_id(self, design_id): return self.designs.get(design_id)
+        async def save_design(self, d): self.designs[d.id] = d
+        async def update_design(self, d): self.designs[d.id] = d
+        async def remove_design(self, design_id):
+            self.designs.pop(design_id, None); self.his.pop(design_id, None)
+        async def page_designs(self, page_num, page_size, conditions=None):
+            rows = list(self.designs.values())
+            return rows, len(rows)
+        async def save_design_his(self, his):
+            self.his.setdefault(his.processDesignId, []).insert(0, his)
+        async def list_design_his(self, design_id): return self.his.get(design_id, [])
+
+    ext = _Ext()
+    eng = EngineImpl(repo, _TestUserProv(), _TestIDGen(), _TestExprEval())
+    facade = JeeflowFacade(eng, repo, ext)
+
+    async def _mk_design(did, name, dtype):
+        await ext.save_design(ProcessDesign(id=did, name=name, displayName=name, type=dtype))
+        assert (await facade.flow("processDesign/updateDefine", {
+            "processDesignId": did, "operator": "user1", "name": name, "displayName": name,
+            "type": dtype, "nodes": [], "edges": []}))["code"] == 0
+
+    async def _deploy(did):
+        r = await facade.flow("processDesign/deploy", {"id": did, "operator": "user1"})
+        assert r["code"] == 0, r
+        return r["data"]["processDefineId"]
+
+    # ① 只有设计稿、从未发布
+    await _mk_design(511, "gone261", "t261none")
+    # ② 唯一一版且被禁用
+    await _mk_design(512, "off261", "t261off")
+    off_define = await _deploy(512)
+    assert (await facade.flow("processDefine/upAndDown",
+                              {"id": off_define, "opType": 0}))["code"] == 0
+    # ③ 两版：v1 启用、v2 禁用 ⇒ 应回落 v1
+    await _mk_design(513, "fall261", "t261fall")
+    v1 = await _deploy(513)
+    v2 = await _deploy(513)
+    assert v1 != v2, "两次 deploy 应生成两个定义行"
+    assert (await facade.flow("processDefine/upAndDown", {"id": v2, "opType": 0}))["code"] == 0
+
+    r = await facade.flow("processDesign/listByType", {})
+    assert r["code"] == 0, r
+    groups = r["data"]
+    assert "t261none" not in groups, f"未发布设计的分组不应出现: {list(groups)}"
+    assert "t261off" not in groups, f"唯一版禁用的分组不应出现: {list(groups)}"
+    fall = groups.get("t261fall")
+    assert fall is not None, f"回落分组应存在: {list(groups)}"
+    assert len(fall) == 1, f"回落分组只有一条: {fall}"
+    assert str(fall[0]["processDefineId"]) == str(v1), \
+        f"最新禁用时应回落到更早的启用版: {fall[0]}（v1={v1} v2={v2}）"
+    assert fall[0]["processDefineState"] == 1, fall[0]
+
+    # 全表不变式：出口的每条 item 都可直接发起
+    for gtype, items in groups.items():
+        assert items, f"空组不应出现在出口: {gtype}"
+        for it in items:
+            assert it["processDefineId"], f"processDefineId 不允许为空（点进去必失败）: {it}"
+            assert it["processDefineState"] == 1, f"processDefineState 恒为 1: {it}"
 
 
 @pytest.mark.asyncio

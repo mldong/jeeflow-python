@@ -576,8 +576,20 @@ class JdbcRepository(ProcessRepository):
     # ── TaskActor ──────────────────────────────────────────────────────────
 
     async def _replace_task_actors(self, conn, task_id: int, actors: list[str]) -> None:
-        await conn.execute(self._sql(
-            "DELETE FROM wf_process_task_actor WHERE process_task_id = ?"), (task_id,))
+        """全量覆写参与者，但不在二级索引上无条件 DELETE（issues/262）。
+
+        MySQL RR 下 `DELETE ... WHERE process_task_id = ?` 即使零匹配也留 gap 锁，
+        而雪花号让并发新建的 task_id 全落同一最右 gap，随后 INSERT 的 insert
+        intention 与之互等成 1213。故先一致性读取主键、无行即不发 DELETE，
+        有行按主键删（唯一索引等值不留 gap）。
+        """
+        rows = await conn.fetchall(self._sql(
+            "SELECT id FROM wf_process_task_actor WHERE process_task_id = ?"), (task_id,))
+        if rows:
+            ids = [r[0] for r in rows]
+            await conn.execute(self._sql(
+                f"DELETE FROM wf_process_task_actor WHERE id IN ({repeat_ph(len(ids))})"),
+                tuple(ids))
         await self._insert_task_actors(conn, task_id, actors)
 
     async def _insert_task_actors(self, conn, task_id: int, actors: list[str]) -> None:

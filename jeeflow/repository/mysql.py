@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 from .base import SqlAdapter, SqlConnection
+from .sync import is_disconnect_error
 
 if TYPE_CHECKING:
     import aiomysql
@@ -53,7 +54,27 @@ class MySqlAdapter(SqlAdapter):
         self._pool = pool
 
     async def acquire(self) -> MysqlConnection:
-        return MysqlConnection(await self._pool.acquire())
+        # 借出即探活：aiomysql 的 _fill_free_pool 能清 at_eof/eof_received/recycle 过期件，
+        # 但 RST/黑洞类断连在借出瞬间仍可能吃一次 2013 —— ping(reconnect=True) 自愈，
+        # 失败按断连码重取一条再探一次（非断连异常原样抛出）。
+        conn = await self._pool.acquire()
+        try:
+            await conn.ping(reconnect=True)
+        except Exception as exc:
+            conn.close()
+            await self._pool.release(conn)
+            if not is_disconnect_error(exc):
+                raise
+            conn = await self._pool.acquire()
+            try:
+                await conn.ping(reconnect=True)
+            except Exception:
+                conn.close()
+                await self._pool.release(conn)
+                raise
+        return MysqlConnection(conn)
 
     async def release(self, conn: SqlConnection) -> None:
+        # aiomysql 0.3.2 pool.py:221 —— conn.closed 时只回收 _used 槽、不入 free list，
+        # 故无需在此分支：已关闭连接交给池回收即可。
         await self._pool.release(conn._conn)

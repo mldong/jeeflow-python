@@ -320,3 +320,38 @@ def test_next_task_nodes_penetrates_decision_join_and_fork_without_drilling_past
         "reviewA", "reviewB",
     ]
     assert isinstance(flow, FlowModel)
+
+
+@pytest.mark.asyncio
+async def test_candidate_branch_repaginates_and_filters_keywords():
+    users = ",".join(f"u{i}" for i in range(1, 14))
+    facade, task_id, *_ = await _setup({"candidateUsers": users})
+
+    fetched = await facade.flow("processTask/candidatePage", {
+        "processTaskId": task_id, "pageNum": 2, "pageSize": 5,
+    })
+    data = fetched["data"]
+    assert (data["pageNum"], data["pageSize"], data["recordCount"], data["totalPage"]) == (2, 5, 13, 3)
+    assert [row["id"] for row in data["rows"]] == ["u6", "u7", "u8", "u9", "u10"]
+
+    filtered = await facade.flow("processTask/candidatePage", {
+        "processTaskId": task_id, "keywords": "U1", "pageNum": 2, "pageSize": 2,
+    })
+    data = filtered["data"]
+    assert (data["pageNum"], data["pageSize"], data["recordCount"], data["totalPage"]) == (2, 2, 5, 3)
+    assert [row["id"] for row in data["rows"]] == ["u11", "u12"]
+
+    legacy = await facade.flow("processTask/candidatePage", {
+        "processTaskId": task_id, "m_LIKE_realName": "u1",
+    })
+    assert legacy["data"]["recordCount"] == 13
+
+    empty_facade, empty_task_id, *_ = await _setup({
+        "candidateUsers": "", "candidateGroups": "missing",
+    })
+    empty = await empty_facade.flow("processTask/candidatePage", {
+        "processTaskId": empty_task_id, "pageNum": 2, "pageSize": 5,
+    })
+    data = empty["data"]
+    assert (data["pageNum"], data["pageSize"], data["recordCount"], data["totalPage"]) == (2, 5, 0, 0)
+    assert data["rows"] == []

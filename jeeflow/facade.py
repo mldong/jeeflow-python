@@ -1555,8 +1555,8 @@ class JeeflowFacade:
         return row
 
     async def _processTask_candidatePage(self, args: dict) -> dict:
-        page_num = self._to_int(args.get("pageNum")) or 1
-        page_size = self._to_int(args.get("pageSize")) or 10
+        page_num = max(1, self._to_int(args.get("pageNum")) or 1)
+        page_size = max(1, self._to_int(args.get("pageSize")) or 10)
         task_id = self._to_int(args.get("processTaskId")) or self._to_int(args.get("id"))
         if not task_id:
             raise ValueError("processTaskId 缺失")
@@ -1613,7 +1613,23 @@ class JeeflowFacade:
                         if user.deptName:
                             src["deptName"] = user.deptName
                 rows.append(self._candidate_row(candidate, src))
-            return self._page_data(rows, len(rows), page_num, page_size)
+            kw = ""
+            for key in ("keywords", "keyword", "userName"):
+                value = args.get(key)
+                if value is not None and str(value).strip():
+                    kw = str(value).strip()
+                    break
+            if kw:
+                low = kw.lower()
+                rows = [
+                    row for row in rows
+                    if any(row.get(k) is not None and low in str(row.get(k)).lower()
+                           for k in ("id", "userId", "realName", "userName"))
+                ]
+            total = len(rows)
+            start = (page_num - 1) * page_size
+            paged = rows[start:start + page_size] if start < total else []
+            return self._page_data(paged, total, page_num, page_size)
         # issues/260：已配置候选源但解析为空必须返回空页，不能悄悄放开成全量用户。
         if configured:
             return self._page_data([], 0, page_num, page_size)
